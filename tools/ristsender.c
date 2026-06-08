@@ -46,11 +46,13 @@
 #define MAX_INPUT_COUNT 20
 #define MAX_OUTPUT_COUNT 20
 
-static int signalReceived = 0;
+static volatile sig_atomic_t signalReceived = 0;
 static int peer_connected_count = 0;
 static struct rist_logging_settings logging_settings = LOGGING_SETTINGS_INITIALIZER;
 static struct rist_callback_object *g_callback_objects = NULL;
 static int g_callback_object_count = 0;
+static struct rist_callback_tcp_object *g_tcp_objects = NULL;
+static volatile int g_tcp_count = 0;
 
 uint64_t prometheus_id = 0;
 
@@ -97,6 +99,20 @@ struct rist_sender_args {
 	int statsinterval;
 	uint16_t stream_id;
 	struct rist_callback_tun_object *callback_tun_object;
+};
+
+#define MPEGTS_PACKET_SIZE  188
+#define MPEGTS_SYNC_BYTE    0x47
+#define TCP_READ_CHUNKS     7
+#define MPEGTS_SEND_SIZE    (7 * MPEGTS_PACKET_SIZE) /* 1316 bytes, fits in standard 1500-byte MTU */
+
+struct rist_callback_tcp_object {
+	int listen_sd;
+	int active_sd;  /* connected/accepted socket, -1 if not yet open */
+	struct rist_ctx_wrap *sender_ctx;
+	char host[256];
+	uint16_t port;
+	bool listen_mode;
 };
 
 #if HAVE_PROMETHEUS_SUPPORT
@@ -152,6 +168,8 @@ const char help_str[] = "Usage: %s [OPTIONS] \nWhere OPTIONS are:\n"
 "       -i | --inputurl  udp://... or rtp://... * | Comma separated list of input udp or rtp URLs            |\n"
 "                                                 | Use tun://@ to read udp data from a tun device defined   |\n"
 "                                                 | using the -t option                                      |\n"
+"                                                 | Use tcp://host:port to receive MPEG-TS over TCP (pull)   |\n"
+"                                                 | Use tcp://@:port to receive MPEG-TS over TCP (push)      |\n"
 "       -o | --outputurl rist://...             * | Comma separated list of output rist URLs                 |\n"
 "       -b | --buffer value                       | Default buffer size for packet retransmissions           |\n"
 "       -s | --secret PWD                         | Default pre-shared encryption secret                     |\n"
@@ -278,6 +296,13 @@ static void input_udp_recv(struct evsocket_ctx *evctx, int fd, short revents, vo
 			data_block.payload_len = recv_bufsize - offset;
 		}
 		if (peer_connected_count) {
+			if ((data_block.payload_len < 188) || (data_block.payload_len >= 188 && data_block.payload_len % 188 != 0))
+				rist_log(&logging_settings, RIST_LOG_WARN,
+					"UDP input: payload size %zu is not a multiple of 188 bytes "
+					"(remainder %zu), stream-id=%u\n",
+					data_block.payload_len,
+					data_block.payload_len % 188,
+					callback_object->udp_config->stream_id);
 			if (rist_sender_data_write(callback_object->sender_ctx->ctx, &data_block) < 0)
 				rist_log(&logging_settings, RIST_LOG_ERROR, "Error writing data in input_udp_recv, socket=%d\n", callback_object->sd);
 		}
@@ -442,8 +467,15 @@ static int sender_stats_callback(void *arg, uint16_t version, char *stats_json, 
 
 static void intHandler(int signal)
 {
-	rist_log(&logging_settings, RIST_LOG_INFO, "Signal %d received\n", signal);
 	signalReceived = signal;
+	if (g_tcp_objects) {
+		for (int i = 0; i < g_tcp_count; i++) {
+			if (g_tcp_objects[i].listen_sd >= 0) {
+				close(g_tcp_objects[i].listen_sd);
+				g_tcp_objects[i].listen_sd = -1;
+			}
+		}
+	}
 }
 
 static struct rist_peer* setup_rist_peer(struct rist_ctx_wrap *w, struct rist_sender_args *setup)
@@ -646,6 +678,168 @@ static PTHREAD_START_FUNC(input_loop, arg)
 	return 0;
 }
 
+static ssize_t ts_find_sync(const uint8_t *buf, ssize_t len)
+{
+	for (ssize_t i = 0; i + MPEGTS_PACKET_SIZE < len; i++) {
+		if (buf[i] == MPEGTS_SYNC_BYTE &&
+			buf[i + MPEGTS_PACKET_SIZE] == MPEGTS_SYNC_BYTE)
+			return i;
+	}
+	return -1;
+}
+
+static PTHREAD_START_FUNC(tcp_input_loop, arg)
+{
+	struct rist_callback_tcp_object *obj = (void *)arg;
+	int sd;
+
+	if (obj->listen_mode) {
+		rist_log(&logging_settings, RIST_LOG_INFO,
+			"TCP: waiting for incoming connection on port %u\n", obj->port);
+		sd = -1;
+		while (!signalReceived) {
+			if (obj->listen_sd < 0)
+				break;
+			fd_set afds;
+			FD_ZERO(&afds);
+			FD_SET(obj->listen_sd, &afds);
+			struct timeval atv;
+			atv.tv_sec = 0;
+			atv.tv_usec = 100000; /* 100 ms */
+			int asel = select(obj->listen_sd + 1, &afds, NULL, NULL, &atv);
+			if (asel < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (asel == 0) continue;
+			sd = accept(obj->listen_sd, NULL, NULL);
+			if (sd < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			break;
+		}
+		if (obj->listen_sd >= 0) {
+			udpsocket_close(obj->listen_sd);
+			obj->listen_sd = -1;
+		}
+		if (sd < 0) {
+			if (!signalReceived)
+				rist_log(&logging_settings, RIST_LOG_ERROR,
+					"TCP: accept() failed: %s\n", strerror(errno));
+			return 0;
+		}
+		rist_log(&logging_settings, RIST_LOG_INFO, "TCP: client connected\n");
+		obj->active_sd = sd;
+		} else {
+		struct sockaddr_in6 sa;
+		memset(&sa, 0, sizeof(sa));
+		if (udpsocket_resolve_host(obj->host, obj->port, (struct sockaddr *)&sa) != 0) {
+			rist_log(&logging_settings, RIST_LOG_ERROR,
+				"TCP: cannot resolve host %s\n", obj->host);
+			return 0;
+		}
+		uint16_t af = sa.sin6_family;
+		sd = socket(af, SOCK_STREAM, 0);
+		if (sd < 0) {
+			rist_log(&logging_settings, RIST_LOG_ERROR,
+				"TCP: socket() failed: %s\n", strerror(errno));
+			return 0;
+		}
+		socklen_t sa_len = (af == AF_INET6) ?
+			sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+		if (connect(sd, (struct sockaddr *)&sa, sa_len) < 0) {
+			rist_log(&logging_settings, RIST_LOG_ERROR,
+				"TCP: connect to %s:%u failed: %s\n",
+				obj->host, obj->port, strerror(errno));
+			udpsocket_close(sd);
+			return 0;
+		}
+		rist_log(&logging_settings, RIST_LOG_INFO,
+			"TCP: connected to %s:%u\n", obj->host, obj->port);
+		obj->active_sd = sd;
+	}
+	uint8_t buf[MPEGTS_PACKET_SIZE * TCP_READ_CHUNKS * 2];
+	ssize_t accumulated = 0;
+	bool synced = false;
+
+
+	while (!signalReceived) {
+		fd_set rfds;
+		FD_ZERO(&rfds);
+		FD_SET(sd, &rfds);
+		struct timeval tv;
+		tv.tv_sec = 0;
+		tv.tv_usec = 100000; /* 100 ms */
+		int sel = select(sd + 1, &rfds, NULL, NULL, &tv);
+		if (sel < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (sel == 0) continue;
+
+		ssize_t r = recv(sd, buf + accumulated,
+			(size_t)((ssize_t)sizeof(buf) - accumulated), 0);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR) continue;
+			rist_log(&logging_settings, RIST_LOG_WARN,
+				"TCP: connection closed (ret=%d)\n", (int)r);
+			break;
+		}
+		accumulated += r;
+
+		if (!synced) {
+			ssize_t offset = ts_find_sync(buf, accumulated);
+			if (offset < 0) {
+				accumulated = 0;
+				continue;
+			}
+			if (offset > 0) {
+				memmove(buf, buf + offset, (size_t)(accumulated - offset));
+				accumulated -= offset;
+			}
+			synced = true;
+			rist_log(&logging_settings, RIST_LOG_DEBUG,
+				"TCP: MPEG-TS sync acquired\n");
+		}
+
+		ssize_t complete = (accumulated / MPEGTS_PACKET_SIZE) * MPEGTS_PACKET_SIZE;
+		if (complete > 0) {
+			ssize_t sent = 0;
+			while (sent < complete) {
+				ssize_t chunk = complete - sent;
+				if (chunk > MPEGTS_SEND_SIZE)
+					chunk = MPEGTS_SEND_SIZE;
+				struct rist_data_block data_block = { 0 };
+				data_block.payload     = buf + sent;
+				data_block.payload_len = (size_t)chunk;
+				data_block.ts_ntp      = 0;
+				data_block.flags       = 0;
+				if (peer_connected_count) {
+					if (rist_sender_data_write(obj->sender_ctx->ctx, &data_block) < 0)
+						rist_log(&logging_settings, RIST_LOG_ERROR,
+							"TCP: error writing data to RIST sender\n");
+				}
+				sent += chunk;
+			}
+			ssize_t leftover = accumulated - complete;
+			if (leftover > 0)
+				memmove(buf, buf + complete, (size_t)leftover);
+			accumulated = leftover;
+			if (accumulated > 0 && buf[0] != MPEGTS_SYNC_BYTE) {
+				rist_log(&logging_settings, RIST_LOG_WARN,
+					"TCP: sync lost, re-syncing\n");
+				synced = false;
+				accumulated = 0;
+			}
+		}
+	}
+
+	udpsocket_close(sd);
+	obj->active_sd = -1;
+	return 0;
+}
+
 static struct rist_ctx_wrap *configure_rist_output_context(char* outputurl,
 	struct rist_sender_args *peer_args, const struct rist_udp_config *udp_config,
 	bool npd, enum rist_profile profile)
@@ -717,6 +911,9 @@ int main(int argc, char *argv[])
 	pthread_t thread_main_loop[MAX_INPUT_COUNT+2] = { 0 };
 	rist_tools_config_object *yaml_config = NULL;
 	char *yamlfile = NULL;
+	struct rist_callback_tcp_object tcp_objects[MAX_INPUT_COUNT] = {{0}};
+	pthread_t tcp_threads[MAX_INPUT_COUNT] = {0};
+	int tcp_count = 0;
 
 	for (size_t i = 0; i < MAX_INPUT_COUNT; i++)
 		event[i] = NULL;
@@ -798,7 +995,7 @@ int main(int argc, char *argv[])
 		case 'n':
 			npd = true;
 			break;
-#if HAVE_PROMETHEUS_SUPPORT
+		#if HAVE_PROMETHEUS_SUPPORT
 		case 'M':
 			enable_prometheus = true;
 			break;
@@ -957,6 +1154,87 @@ int main(int argc, char *argv[])
 		if (!inputtoken)
 			break;
 
+		/* --- TCP MPEG-TS input: tcp://host:port (pull) or tcp://@:port (push) --- */
+		if (strncmp(inputtoken, "tcp://", 6) == 0) {
+			const char *addr = inputtoken + 6;
+			bool tcp_listen = (*addr == '@');
+			if (tcp_listen) addr++;
+
+			char tcp_host[256] = {0};
+			uint16_t tcp_port = 0;
+			const char *colon = strrchr(addr, ':');
+			if (!colon || sscanf(colon + 1, "%hu", &tcp_port) != 1 || tcp_port == 0) {
+				rist_log(&logging_settings, RIST_LOG_ERROR,
+					"Could not parse TCP URL: %s\n", inputtoken);
+				goto next;
+			}
+			snprintf(tcp_host, sizeof(tcp_host), "%.*s",
+				(int)(colon - addr), addr);
+
+			peer_args.callback_tun_object = &callback_tun_object;
+			struct rist_udp_config dummy_udp = {0};
+			callback_object[i].sender_ctx = configure_rist_output_context(
+				outputurl, &peer_args, &dummy_udp, npd, profile);
+			if (!callback_object[i].sender_ctx)
+				goto shutdown;
+			for (size_t j = 0; j < MAX_OUTPUT_COUNT; j++) {
+				if (!callback_tun_object.sender_ctx)
+					callback_tun_object.sender_ctx = callback_object[i].sender_ctx->ctx;
+			}
+
+			struct rist_callback_tcp_object *tcp_obj = &tcp_objects[tcp_count];
+			tcp_obj->sender_ctx   = callback_object[i].sender_ctx;
+			tcp_obj->port         = tcp_port;
+			tcp_obj->listen_mode  = tcp_listen;
+			tcp_obj->listen_sd    = -1;
+			tcp_obj->active_sd    = -1;
+			snprintf(tcp_obj->host, sizeof(tcp_obj->host), "%s", tcp_host);
+
+			if (tcp_listen) {
+				int lsd = socket(AF_INET, SOCK_STREAM, 0);
+				if (lsd < 0) {
+					rist_log(&logging_settings, RIST_LOG_ERROR,
+						"TCP: socket() failed: %s\n", strerror(errno));
+					goto next;
+				}
+				int yes = 1;
+				setsockopt(lsd, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+				struct sockaddr_in a4 = {0};
+				a4.sin_family      = AF_INET;
+				a4.sin_port        = htons(tcp_port);
+				a4.sin_addr.s_addr = INADDR_ANY;
+				if (bind(lsd, (struct sockaddr *)&a4, sizeof(a4)) < 0 ||
+					listen(lsd, 1) < 0) {
+					rist_log(&logging_settings, RIST_LOG_ERROR,
+						"TCP: bind/listen on port %u failed: %s\n",
+						tcp_port, strerror(errno));
+					udpsocket_close(lsd);
+					goto next;
+				}
+				tcp_obj->listen_sd = lsd;
+				rist_log(&logging_settings, RIST_LOG_INFO,
+					"TCP: listening on port %u (push mode)\n", tcp_port);
+			} else {
+				rist_log(&logging_settings, RIST_LOG_INFO,
+					"TCP: will connect to %s:%u (pull mode)\n",
+					tcp_host, tcp_port);
+			}
+
+			if (pthread_create(&tcp_threads[tcp_count], NULL, tcp_input_loop, tcp_obj) != 0) {
+				rist_log(&logging_settings, RIST_LOG_ERROR,
+					"Could not start TCP input thread\n");
+				if (tcp_obj->listen_sd >= 0) {
+					udpsocket_close(tcp_obj->listen_sd);
+					tcp_obj->listen_sd = -1;
+				}
+				goto shutdown;
+			}
+			tcp_count++;
+			atleast_one_socket_opened = true;
+			goto next;
+		}
+		/* --- end TCP handling --- */
+
 		// First parse extra url and parameters
 		if (rist_parse_udp_address2(inputtoken, &udp_config)) {
 			rist_log(&logging_settings, RIST_LOG_ERROR, "Could not parse inputurl %s\n", inputtoken);
@@ -1112,7 +1390,7 @@ int main(int argc, char *argv[])
 			udp_config = NULL;
 			callback_object[i].evctx = evctx;
 			event[i] = evsocket_addevent(callback_object[i].evctx, callback_object[i].sd, EVSOCKET_EV_READ, input_udp_recv, input_udp_sockerr,
-				(void *)&callback_object[i]);
+					(void *)&callback_object[i]);
 		}
 
 next:
@@ -1125,19 +1403,35 @@ next:
 
 	g_callback_objects = callback_object;
 	g_callback_object_count = MAX_INPUT_COUNT;
+	g_tcp_objects = tcp_objects;
+	g_tcp_count = tcp_count;
 
-	if (evctx && pthread_create(&thread_main_loop[0], NULL, input_loop, (void *)callback_object) != 0)
-	{
-		rist_log(&logging_settings, RIST_LOG_ERROR, "Could not start udp receiver thread\n");
-		goto shutdown;
-	}
-	thread_started[0] = true;
-
-	for (size_t i = 0; i < MAX_INPUT_COUNT; i++) {
-		if (((rist_listens && i == 0) || !rist_listens) &&
-			 callback_object[i].sender_ctx && rist_start(callback_object[i].sender_ctx->ctx) == -1) {
-			rist_log(&logging_settings, RIST_LOG_ERROR, "Could not start rist sender\n");
+	if (evctx) {
+		if (pthread_create(&thread_main_loop[0], NULL, input_loop, (void *)callback_object) != 0)
+		{
+			rist_log(&logging_settings, RIST_LOG_ERROR, "Could not start udp receiver thread\n");
 			goto shutdown;
+		}
+		thread_started[0] = true;
+	}
+
+	/* Track already-started sender contexts to avoid calling rist_start() twice
+	   (pointers can be shared between callback_object entries in multiplex mode) */
+	struct rist_ctx_wrap *started_sender[MAX_INPUT_COUNT] = {NULL};
+	int started_sender_count = 0;
+	for (size_t i = 0; i < MAX_INPUT_COUNT; i++) {
+		if (((rist_listens && i == 0) || !rist_listens) && callback_object[i].sender_ctx) {
+			bool already = false;
+			for (int d = 0; d < started_sender_count; d++) {
+				if (started_sender[d] == callback_object[i].sender_ctx) { already = true; break; }
+			}
+			if (!already) {
+				started_sender[started_sender_count++] = callback_object[i].sender_ctx;
+				if (rist_start(callback_object[i].sender_ctx->ctx) == -1) {
+					rist_log(&logging_settings, RIST_LOG_ERROR, "Could not start rist sender\n");
+					goto shutdown;
+				}
+			}
 		}
 		if (callback_object[i].receiver_ctx && rist_start(callback_object[i].receiver_ctx->ctx) == -1) {
 			rist_log(&logging_settings, RIST_LOG_ERROR, "Could not start rist receiver\n");
@@ -1163,8 +1457,16 @@ next:
 #else
 		pause();
 #endif
+	rist_log(&logging_settings, RIST_LOG_INFO, "Signal %d received\n", (int)signalReceived);
 
 shutdown:
+	/* Close any pending TCP listen sockets to unblock accept() in TCP threads */
+	for (int i = 0; i < tcp_count; i++) {
+		if (tcp_objects[i].listen_sd >= 0) {
+			udpsocket_close(tcp_objects[i].listen_sd);
+			tcp_objects[i].listen_sd = -1;
+		}
+	}
 	if (udp_config) {
 		rist_udp_config_free2(&udp_config);
 	}
@@ -1190,6 +1492,11 @@ shutdown:
 	for (size_t i = 0; i <= MAX_INPUT_COUNT; i++) {
 		if (thread_started[i])
 			pthread_join(thread_main_loop[i], NULL);
+	}
+
+	for (int i = 0; i < tcp_count; i++) {
+		if (tcp_threads[i])
+			pthread_join(tcp_threads[i], NULL);
 	}
 
 	rist_logging_unset_global();
